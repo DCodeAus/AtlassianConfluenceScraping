@@ -31,6 +31,7 @@ are meant to behave the same, and these checks hold both to it.
 import csv
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -48,6 +49,10 @@ EXPORT = "confluence_export_TEAM"
 POWERSHELL = ["pwsh", "-NoProfile"]
 
 failures = []
+
+# Each language's pages.json for the Power Automate flow, so the Python
+# and PowerShell versions can be checked against each other at the end.
+flow_results = {}
 
 
 def check(label, ok, detail=""):
@@ -199,6 +204,92 @@ def run_suite(language, work):
         run("confluence_sharepoint_paste", extra_env=markdown_env)
         pasted = len(os.listdir(os.path.join(work, "paste", "pages"))) if os.path.isdir(os.path.join(work, "paste", "pages")) else 0
         check("SharePoint paste makes a page for each 'sharepoint' row", pasted == sum(r["destination"] == "sharepoint" for r in rows), f"got {pasted}")
+        check("SharePoint paste with no site address makes no Power Automate files",
+              not os.path.isdir(os.path.join(work, "paste", "power_automate")))
+
+        # The Power Automate files, on a copy with chosen destinations: the
+        # home page (awkward title, an image another page borrows), the page
+        # with attachments, the page that borrows images, the page with
+        # links, and Page 7 (which that page links to) go to SharePoint.
+        flow_export = os.path.join(work, "flowcopy")
+        shutil.copytree(export, flow_export)
+        flow_ids = {"1001", "1002", "1005", "1006", "1007"}
+        destinations = os.path.join(flow_export, "page_destinations.csv")
+        with open(destinations, encoding="utf-8-sig", newline="") as f:
+            flow_rows = list(csv.DictReader(f))
+        for row in flow_rows:
+            row["destination"] = "sharepoint" if row["id"] in flow_ids else "azure"
+        with open(destinations, "w", encoding="utf-8-sig", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(flow_rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(flow_rows)
+        flow_env = {"CONFLUENCE_EXPORT_DIR": "flowcopy", "CONFLUENCE_PASTE_EXPORT_DIR": "pasteflow",
+                    "CONFLUENCE_SHAREPOINT_SITE_URL": "https://contoso.sharepoint.com/sites/Team/SitePages/Home.aspx"}
+        run("confluence_sharepoint_paste", extra_env=flow_env)
+        flow_dir = os.path.join(work, "pasteflow", "power_automate", "ConfluenceImport")
+        pages_json = os.path.join(flow_dir, "pages.json")
+        raw = b""
+        if os.path.isfile(pages_json):
+            with open(pages_json, "rb") as f:
+                raw = f.read()
+        check("flow: pages.json is written", bool(raw))
+        check("flow: pages.json has no BOM (Power Automate's json() can trip on one)", not raw.startswith(b"\xef\xbb\xbf"), raw[:10])
+        flow = json.loads(raw.decode("utf-8")) if raw else {"pages": []}
+        flow_results[language] = flow
+        by_id = {p["id"]: p for p in flow["pages"]}
+        check("flow: one entry per 'sharepoint' page", sorted(by_id) == sorted(flow_ids), str(sorted(by_id)))
+        test_flow = read_json(os.path.join(flow_dir, "pages_test.json")) if os.path.isfile(os.path.join(flow_dir, "pages_test.json")) else {}
+        check("flow: pages_test.json has just the first page", len(test_flow.get("pages", [])) == 1)
+        check("flow: the site address is cut down to the site itself",
+              flow.get("site_url") == "https://contoso.sharepoint.com/sites/Team", flow.get("site_url"))
+
+        canvases = {}
+        for page_id, entry in by_id.items():
+            canvas_text = entry.get("save_body", {}).get("CanvasContent1")
+            try:
+                canvases[page_id] = json.loads(canvas_text) if isinstance(canvas_text, str) else None
+            except ValueError:
+                canvases[page_id] = None
+        check("flow: CanvasContent1 is JSON written as text, as SharePoint wants",
+              all(isinstance(c, list) for c in canvases.values()), str(canvases)[:300])
+        check("flow: every page is one text web part holding its content",
+              all(isinstance(c, list) and len(c) == 1 and c[0].get("controlType") == 4 and c[0].get("innerHTML") for c in canvases.values()))
+
+        def flow_html(page_id):
+            canvas = canvases.get(page_id)
+            return canvas[0]["innerHTML"] if canvas else ""
+
+        home_page = by_id.get("1001", {})
+        check("flow: a page's file name is made safe from its title",
+              home_page.get("page_url") == "/sites/Team/SitePages/ConfluenceImport/Café-Notes-Q3-Q4-plan.aspx", home_page.get("page_url"))
+        check("flow: the copy request names the template and the encoded new address",
+              "Confluence-import-template.aspx" in home_page.get("copy_uri", "")
+              and "ConfluenceImport%2FCaf%C3%A9" not in home_page.get("copy_uri", "")
+              and "/ConfluenceImport/Caf%C3%A9-Notes-Q3-Q4-plan.aspx'" in home_page.get("copy_uri", ""), home_page.get("copy_uri"))
+        check("flow: the title is the real Confluence title", home_page.get("save_body", {}).get("Title") == "Café “Notes” – Q3/Q4: plan?")
+        attachments_html = flow_html("1002")
+        check("flow: an image becomes a real image in Site Assets, and the file is uploaded with it",
+              '<img src="/sites/Team/SiteAssets/ConfluenceImport/1002/a.pdf"' in attachments_html
+              and os.path.isfile(os.path.join(flow_dir, "1002", "a.pdf")), attachments_html[:300])
+        borrowed_html = flow_html("1005")
+        check("flow: an image borrowed from another page is uploaded with the page that shows it",
+              '/SiteAssets/ConfluenceImport/1005/diagram.png"' in borrowed_html
+              and os.path.isfile(os.path.join(flow_dir, "1005", "diagram.png")), borrowed_html[:400])
+        check("flow: images from another space, or never saved, keep a visible placeholder",
+              borrowed_html.count("[INSERT IMAGE HERE") == 3, borrowed_html[:600])
+        links_html = flow_html("1006")
+        check("flow: a link to another page being imported becomes a real link",
+              '<a href="/sites/Team/SitePages/ConfluenceImport/Page-7.aspx">Page 7</a>' in links_html, links_html[:600])
+        check("flow: a link to a page that isn't coming stays visibly unresolved",
+              '[UNRESOLVED LINK: "Deleted long ago"]' in links_html, links_html[:600])
+        pasted_html = ""
+        pasted_page = next((p for p in manifest if p["id"] == "1002"), None)
+        if pasted_page:
+            pasted_path = os.path.join(work, "pasteflow", *pasted_page["folder"].replace("\\", "/").split("/"), "content.html")
+            if os.path.isfile(pasted_path):
+                with open(pasted_path, encoding="utf-8-sig") as f:
+                    pasted_html = f.read()
+        check("flow: the copy-paste files still have their placeholders", "[INSERT IMAGE HERE" in pasted_html, pasted_html[:300])
 
         run("confluence_table_to_csv", "Table page", extra_env=markdown_env)
         table = os.path.join(work, "tables", "Table page.csv")
@@ -345,6 +436,31 @@ def main():
             run_suite(language, os.path.join(work, language))
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+    if len(flow_results) == 2:
+        # The page content is JSON inside a JSON string, and the two
+        # languages write the same thing with different escaping - so
+        # compare what it means, not the exact characters.
+        def comparable(flow):
+            flow = json.loads(json.dumps(flow))
+            for page in flow.get("pages", []):
+                body = page.get("save_body", {})
+                if isinstance(body.get("CanvasContent1"), str):
+                    body["CanvasContent1"] = json.loads(body["CanvasContent1"])
+                    # PowerShell's XML reader drops line breaks that sit
+                    # between tags and Python's keeps them - the same in a
+                    # browser, so whitespace isn't compared.
+                    for web_part in body["CanvasContent1"]:
+                        if isinstance(web_part.get("innerHTML"), str):
+                            web_part["innerHTML"] = re.sub(r"\s+", "", web_part["innerHTML"])
+            return flow
+        print("\n=== Both languages ===")
+        py_flow, ps_flow = comparable(flow_results["py"]), comparable(flow_results["ps"])
+        differences = [f"{key}: {py_flow.get(key)!r} vs {ps_flow.get(key)!r}" for key in py_flow if key != "pages" and py_flow.get(key) != ps_flow.get(key)]
+        for py_page, ps_page in zip(py_flow.get("pages", []), ps_flow.get("pages", [])):
+            differences += [f"page {py_page.get('id')} {key}: {py_page.get(key)!r}"[:400] + f" vs {ps_page.get(key)!r}"[:400]
+                            for key in py_page if py_page.get(key) != ps_page.get(key)]
+        check("flow: Python and PowerShell write the same pages.json", py_flow == ps_flow, " | ".join(differences)[:1500])
 
     print()
     if failures:
