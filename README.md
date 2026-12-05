@@ -66,7 +66,9 @@ Run each from inside this folder. Every script has a `.py` twin that does the sa
 #    - "azure" pages: lay them out the way the wiki expects, then copy the
 #      result into your wiki clone and push (see docs/azure-devops-wiki.md):
 .\confluence_to_azure_wiki.ps1
-#    - "sharepoint" pages, turn them into paste-ready HTML:
+#    - "sharepoint" pages, turn them into paste-ready HTML - give it your
+#      site's address too and it also builds the upload folder for the
+#      Power Automate flow (see docs/power-automate.md):
 .\confluence_sharepoint_paste.ps1
 #    - a page that's really just a table (an on-call roster, say):
 .\confluence_table_to_csv.ps1 "Page Title"
@@ -90,7 +92,7 @@ Every script comes as a `.ps1` and a `.py` that do the same thing. Keep them all
 | `confluence_verify_live_content` | Thorough check: compares every page and attachment with live Confluence. | [Checking an export](docs/checking-an-export.md) |
 | `confluence_html_to_markdown` | Converts pages to Markdown and sorts them into Azure / SharePoint / discard by your `page_destinations.csv`. | [Converting](docs/converting-to-markdown.md) |
 | `confluence_to_azure_wiki` | Lays the Azure pages out the way an Azure DevOps Wiki repo expects - page tree, `.order`, `.attachments`, real links. | [Azure DevOps Wiki](docs/azure-devops-wiki.md) |
-| `confluence_sharepoint_paste` | Turns the SharePoint pages into HTML you copy-paste into a new SharePoint page. | [SharePoint](docs/sharepoint.md) |
+| `confluence_sharepoint_paste` | Turns the SharePoint pages into HTML you copy-paste into a new SharePoint page - and, given your site's address, an upload folder for the Power Automate flow. | [SharePoint](docs/sharepoint.md), [Power Automate](docs/power-automate.md) |
 | `confluence_table_to_csv` | Pulls the tables off one page as CSV, to create a SharePoint List from. | [Tables](docs/sharepoint.md#pages-that-are-really-just-a-table) |
 
 **Sometimes useful**
@@ -118,7 +120,7 @@ Every script comes as a `.ps1` and a `.py` that do the same thing. Keep them all
 - [Converting to Markdown](docs/converting-to-markdown.md)
 - [Getting pages into Azure DevOps Wiki](docs/azure-devops-wiki.md) - including first-time git steps
 - [Getting pages into SharePoint](docs/sharepoint.md) - and pages that are really a table
-- [Setting up Power Automate](docs/power-automate.md) - trying to automate the SharePoint side
+- [Setting up Power Automate](docs/power-automate.md) - a flow that creates the SharePoint pages for you (untested on a real tenant so far)
 - [When something goes wrong](docs/troubleshooting.md)
 - [Running Python in VS Code](docs/python-in-vs-code.md)
 - [Changing the scripts](docs/changing-the-scripts.md) - and running the tests
@@ -130,7 +132,7 @@ Every script comes as a `.ps1` and a `.py` that do the same thing. Keep them all
 - [x] Pulling every page down, content and images
 - [x] Converting it all to Markdown, split by destination via the classification CSV, with the Azure/SharePoint length check
 - [x] Azure DevOps Wiki: `confluence_to_azure_wiki` lays the `azure/` pages out the way the wiki repo expects (page tree, `.order`, `.attachments`, real links between pages), then it's a `git push`
-- [ ] SharePoint: no admin access to automate via Graph API yet, so `confluence_sharepoint_paste` generates paste-ready HTML but page creation itself is still a manual copy-paste per page - Power Automate is the next thing to try, see [Setting up Power Automate](docs/power-automate.md), but that's untested against a real tenant so far
+- [ ] SharePoint: `confluence_sharepoint_paste` generates paste-ready HTML for a manual copy-paste per page, and, given your site's address, an upload folder for a Power Automate flow that creates the pages itself under your normal login (no Graph API, no admin) - see [Setting up Power Automate](docs/power-automate.md). The flow is written up but **untested against a real tenant so far**
 
 ## Questions and problems
 
