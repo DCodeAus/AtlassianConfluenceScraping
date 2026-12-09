@@ -29,7 +29,7 @@ If you *do* have (or can get) the Entra ID access this needs, the Graph API's Pa
 
 No Entra ID access, but want more than copy-paste? **Power Automate** is worth trying, since its own SharePoint connector runs under your normal signed-in permissions rather than a separate app registration - it sometimes gets through the exact gate that blocks Graph API automation. Nothing here has been tried against a real tenant yet, so treat it as "the next thing to try," not a finished recipe.
 
-[Setting up Power Automate](power-automate.md) has the full first-time walkthrough: creating a flow, the actual connectivity test, and (if that works) the two-part approach to creating a real page, plus troubleshooting for the likely snags.
+Give `confluence_sharepoint_paste` your site's address when it asks, and as well as the copy-paste files it builds an upload folder for a Power Automate flow, with real images and real links between the imported pages. [Setting up Power Automate](power-automate.md) has the full first-time walkthrough: the connectivity test, uploading that folder, building the flow, trying it on one page, then running the rest, plus troubleshooting for the likely snags.
 
 ## Pages that are really just a table
 

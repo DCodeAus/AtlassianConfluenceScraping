@@ -27,13 +27,28 @@ Asks which export folder this is for and where to put the paste-ready
 - give it the same export folder name you gave confluence_extractor for
 whichever space this is. Set CONFLUENCE_EXPORT_DIR and
 CONFLUENCE_PASTE_EXPORT_DIR to fix both in advance for unattended runs.
+
+Then, optionally, your SharePoint site's address. Leave it blank and
+nothing else changes. Give it, and the script ALSO builds a
+power_automate/ConfluenceImport folder for the Power Automate flow in
+docs/power-automate.md: every page ready to upload, with its images and
+links already pointing at where they'll live in SharePoint, plus
+pages.json (every page) and pages_test.json (just the first one) for the
+flow to read. You drag that folder into the site's Site Assets library
+in your browser, then run the flow. Set CONFLUENCE_SHAREPOINT_SITE_URL
+to answer this in advance.
+
+NOT YET TRIED AGAINST A REAL SHAREPOINT SITE - docs/power-automate.md
+says how to test it safely on one page first.
 """
 
 import csv
+import json
 import os
 import re
 import shutil
 import xml.etree.ElementTree as ET
+from urllib.parse import quote, unquote, urlsplit
 
 # Everything the scripts here have in common - the questions, reading an
 # export folder, making sense of Confluence's page HTML - lives in
@@ -83,6 +98,114 @@ CURRENT_ATTACHMENT_MAP = {}
 # carry an opaque userkey/username in the storage HTML, this is the
 # extractor's best-effort resolution of those to an actual name.
 USER_DISPLAY_NAMES = {}
+
+# --- The Power Automate version (only if you give a site address) ---
+#
+# Each page is converted twice: once for copy-paste (placeholders for
+# images and links, as above), and once for the Power Automate flow. For
+# the flow we already know exactly where every image and page WILL be in
+# SharePoint once uploaded, so they can be real images and real links
+# straight away. FLOW_MODE says which of the two is being built right now.
+FLOW_MODE = False
+
+# The site's path without the https://name.sharepoint.com part, e.g.
+# "/sites/Team" - "" for the tenant's top-level site.
+SITE_PATH = ""
+
+# The folder you'll drag into the site's Site Assets library, and the
+# folder the flow puts the pages in inside Site Pages. Same name for both,
+# so it's easy to find (and to delete everything if a test goes wrong).
+# Site Pages gets its own folder so an imported page can never overwrite
+# one of the site's own pages, such as Home.aspx.
+IMPORT_FOLDER = "ConfluenceImport"
+
+# The blank page you make by hand once, which the flow copies for every
+# imported page - copying a real page SharePoint made itself is the most
+# reliable way to get a proper modern page without admin rights.
+TEMPLATE_PAGE_NAME = "Confluence-import-template.aspx"
+
+# Filled in once per run (see main()): page title -> where that page will
+# be in SharePoint, for every page being imported, so links between them
+# can be real links. And title -> manifest entry for every page in the
+# export, for images one page borrows from another.
+PAGE_URL_BY_TITLE = {}
+PAGE_BY_TITLE = {}
+
+# Filled in per page while FLOW_MODE is on: the page being converted, and
+# the image/attachment files it needs uploaded with it, as
+# name-in-the-upload-folder -> where it is in the export.
+CURRENT_PAGE = {}
+CURRENT_FLOW_FILES = {}
+
+
+def site_path_from_url(site_url):
+    """The site part of whatever SharePoint address was pasted in -
+    https://contoso.sharepoint.com/sites/Team/SitePages/Home.aspx gives
+    /sites/Team. Sites live under /sites/ or /teams/; anything else is the
+    tenant's top-level site, whose path is empty. An address copied from
+    the browser has spaces etc. percent-encoded (%20), so that's undone
+    here - it's encoded again, once, wherever it's used."""
+    path_parts = [unquote(p) for p in urlsplit(site_url.strip()).path.split("/") if p]
+    if len(path_parts) >= 2 and path_parts[0].lower() in ("sites", "teams"):
+        return "/" + path_parts[0] + "/" + path_parts[1]
+    return ""
+
+
+def encode_url_path(path):
+    """A server-relative path made safe for a link or a REST call -
+    spaces, accents and so on percent-encoded, the slashes kept."""
+    return quote(path, safe="/")
+
+
+def page_file_name(title, page_id, used_names):
+    """The file name a page gets in Site Pages, from its title: letters
+    and numbers kept, every run of anything else (spaces, punctuation,
+    curly quotes) becomes one hyphen, so it's always safe in a SharePoint
+    address. A second page that comes out the same gets its page id added,
+    so neither overwrites the other."""
+    name = re.sub(r"[^\w]+", "-", title).strip("-_")[:80].strip("-_") or "Page"
+    if name.lower() in used_names:
+        name = f"{name}-{page_id}"
+    used_names.add(name.lower())
+    return name + ".aspx"
+
+
+def find_attachment_file(attachment_ref):
+    """For an image or attachment link, which file in the export it means
+    - as the name to upload it under - or None if it isn't in this export
+    (never saved, or from another space). Usually it's the current page's
+    own file; an image "borrowed" from another page in the same space names
+    that page. Each file found is remembered in CURRENT_FLOW_FILES so it
+    gets copied into the upload folder."""
+    filename = get_attr(attachment_ref, "filename")
+    if not filename:
+        return None
+    owner = CURRENT_PAGE
+    borrowed_from = find_child_by_local_name(attachment_ref, "page")
+    if borrowed_from is not None:
+        if get_attr(borrowed_from, "space-key"):
+            return None
+        owner = PAGE_BY_TITLE.get(get_attr(borrowed_from, "content-title"))
+        if owner is None:
+            return None
+    saved_name = build_attachment_map(owner.get("attachments", [])).get(filename, filename)
+    source = os.path.join(EXPORT_DIR, normalise_relative_path(owner["folder"]), "images", saved_name)
+    if not os.path.isfile(source):
+        return None
+    # Two different files with the same name (one the page's own, one
+    # borrowed): the borrowed one gets its page id in front, so both fit
+    # in the same folder.
+    upload_name = saved_name
+    if CURRENT_FLOW_FILES.get(upload_name, source) != source:
+        upload_name = f"{owner['id']}-{saved_name}"
+    CURRENT_FLOW_FILES[upload_name] = source
+    return upload_name
+
+
+def flow_file_url(upload_name):
+    """Where an uploaded image/attachment will be once you've dragged the
+    ConfluenceImport folder into Site Assets."""
+    return encode_url_path(f"{SITE_PATH}/SiteAssets/{IMPORT_FOLDER}/{CURRENT_PAGE['id']}/{upload_name}")
 
 
 def convert_node_to_html(elem):
@@ -146,6 +269,11 @@ def convert_element_to_html(elem):
             filename = get_attr(attachment_ref, "filename")
             saved_name = CURRENT_ATTACHMENT_MAP.get(filename, filename) if filename else None
             display_text = link_text or filename or "attachment"
+            # For the flow the file gets uploaded too, so this can be a
+            # real link to where it'll be.
+            upload_name = find_attachment_file(attachment_ref) if FLOW_MODE else None
+            if upload_name:
+                return f'<a href="{escape_html_attr(flow_file_url(upload_name))}">{escape_html_text(display_text)}</a>'
             if filename:
                 return (
                     f"{escape_html_text(display_text)} <strong>[ATTACH FILE HERE: "
@@ -168,6 +296,13 @@ def convert_element_to_html(elem):
         # point is that a person notices this.
         target_title = get_attr(page_ref, "content-title") if page_ref is not None else None
         display_text = link_text or target_title or "link"
+        # For the flow, a link to another page being imported the same way
+        # can be a real link - we already know where that page will be.
+        # A page in another space is never one of ours, even if a page
+        # here has the same title.
+        target_url = PAGE_URL_BY_TITLE.get(target_title) if FLOW_MODE and target_title else None
+        if target_url and not get_attr(page_ref, "space-key"):
+            return f'<a href="{escape_html_attr(target_url)}">{display_text}</a>'
         if target_title:
             return f'{display_text} <strong>[UNRESOLVED LINK: "{escape_html_text(target_title)}"]</strong>'
         return f"{display_text} <strong>[UNRESOLVED LINK]</strong>"
@@ -223,6 +358,11 @@ def convert_element_to_html(elem):
 
         if attachment_ref is not None:
             filename = get_attr(attachment_ref, "filename")
+            # For the flow the image gets uploaded too, so it can be a
+            # real image pointing at where it'll be.
+            upload_name = find_attachment_file(attachment_ref) if FLOW_MODE else None
+            if upload_name:
+                return f'<p><img src="{escape_html_attr(flow_file_url(upload_name))}" alt="{escape_html_attr(filename)}"></p>'
             if filename:
                 # A pasted <img src="images/..."> can't resolve once it's in
                 # a browser's clipboard - there's no server behind a
@@ -320,17 +460,147 @@ def build_related_pages_html(page_entry, children_by_parent_id):
     if not parent_title and not children_titles:
         return ""
 
+    def related_link(title):
+        # For the flow, a page being imported the same way gets a real
+        # link; everything else keeps the visible marker.
+        url = PAGE_URL_BY_TITLE.get(title) if FLOW_MODE else None
+        if url:
+            return f'<a href="{escape_html_attr(url)}">{escape_html_text(title)}</a>'
+        return f'[UNRESOLVED LINK: "{escape_html_text(title)}"]'
+
     parts = ["<hr>", "<h2>Related pages</h2>"]
 
     if parent_title:
-        parts.append(f'<p><strong>Parent page:</strong> [UNRESOLVED LINK: "{escape_html_text(parent_title)}"]</p>')
+        parts.append(f"<p><strong>Parent page:</strong> {related_link(parent_title)}</p>")
 
     if children_titles:
         parts.append("<p><strong>Sub-pages:</strong></p>")
-        items = "".join(f'<li>[UNRESOLVED LINK: "{escape_html_text(title)}"]</li>' for title in children_titles)
+        items = "".join(f"<li>{related_link(title)}</li>" for title in children_titles)
         parts.append(f"<ul>{items}</ul>")
 
     return "".join(parts)
+
+
+SITE_URL_HELP = [
+    "Only needed for the Power Automate flow (docs/power-automate.md),",
+    "which creates the SharePoint pages for you instead of copy-paste.",
+    "Open the SharePoint site the pages are going to in your browser and",
+    "copy the address - e.g. https://contoso.sharepoint.com/sites/Team",
+    "(the address of any page on that site works too).",
+    "Leave blank to just make the copy-paste files, as before.",
+]
+
+
+def ask_site_url():
+    """The SharePoint site's address, or "" to skip the Power Automate
+    files. CONFLUENCE_SHAREPOINT_SITE_URL answers it in advance. Asked
+    again until it's blank or looks like a web address, so a typo here
+    doesn't quietly build links that point nowhere."""
+    answer = os.environ.get("CONFLUENCE_SHAREPOINT_SITE_URL")
+    while True:
+        if answer is None:
+            try:
+                answer = input_with_help("SharePoint site address for Power Automate (blank to skip): ", SITE_URL_HELP)
+            except EOFError:
+                answer = ""
+        answer = answer.strip().strip('"').strip("'")
+        if not answer or re.match(r"https?://[^/]+", answer, re.IGNORECASE):
+            return answer
+        print("That doesn't look like a web address - it should start with https://")
+        answer = None
+
+
+def text_web_part_id(page_id):
+    """SharePoint wants an id for the text box holding each page's
+    content. It only has to look like one and not clash on the same page,
+    so it's made from the page id: the same every run, from either
+    script."""
+    digits = re.sub(r"\D", "", page_id)[-12:].zfill(12)
+    return f"00000000-0000-4000-8000-{digits}"
+
+
+def build_canvas_content(page_id, inner_html):
+    """The page's content the way SharePoint stores it (its "CanvasContent1"
+    field): a list of the boxes ("web parts") on the page, written out as
+    text. Here that's one full-width text box holding the whole page. It's
+    a piece of JSON written as one string, inside the JSON file - that's
+    what SharePoint expects, and why it's built here rather than in the
+    flow."""
+    text_web_part = {
+        "controlType": 4,
+        "id": text_web_part_id(page_id),
+        "position": {"zoneIndex": 1, "sectionIndex": 1, "controlIndex": 1, "sectionFactor": 12, "layoutIndex": 1},
+        "emphasis": {},
+        "displayMode": 2,
+        "innerHTML": f"<div>{inner_html}</div>",
+        "editorType": "CKEditor",
+    }
+    return json.dumps([text_web_part], ensure_ascii=False, separators=(",", ":"))
+
+
+def rest_path_value(path):
+    """A server-relative path written the way SharePoint's REST calls take
+    it: percent-encoded, in single quotes."""
+    return "'" + encode_url_path(path) + "'"
+
+
+def build_flow_page(page_entry, root_element, children_by_parent_id, tags_html, flow_dir):
+    """Converts one page again, this time with real images and links (see
+    FLOW_MODE), copies the files it needs into the upload folder, and
+    returns its entry for pages.json - including the exact requests the
+    flow sends, so nobody has to build them by hand in Power Automate."""
+    global FLOW_MODE, CURRENT_PAGE, CURRENT_FLOW_FILES
+    FLOW_MODE, CURRENT_PAGE, CURRENT_FLOW_FILES = True, page_entry, {}
+    try:
+        body_html = convert_node_to_html(root_element)
+        related_pages_html = build_related_pages_html(page_entry, children_by_parent_id)
+    finally:
+        FLOW_MODE = False
+
+    if CURRENT_FLOW_FILES:
+        page_files_dir = os.path.join(flow_dir, page_entry["id"])
+        os.makedirs(page_files_dir, exist_ok=True)
+        for upload_name, source in CURRENT_FLOW_FILES.items():
+            shutil.copyfile(source, os.path.join(page_files_dir, upload_name))
+
+    page_url = page_entry["sharepoint_url"]
+    template_url = f"{SITE_PATH}/SitePages/{TEMPLATE_PAGE_NAME}"
+    return {
+        "id": page_entry["id"],
+        "title": page_entry["title"],
+        "page_url": page_url,
+        # Copies the template page to this page's address (replacing it if
+        # it's there from an earlier run, so running again is safe).
+        "copy_uri": (
+            "_api/web/GetFileByServerRelativePath(decodedurl=@a1)/CopyTo(strNewUrl=@a2,bOverWrite=true)"
+            f"?@a1={rest_path_value(template_url)}&@a2={rest_path_value(page_url)}"
+        ),
+        # Looks up the new page's number, which the last three steps need.
+        "item_uri": (
+            "_api/web/GetFileByServerRelativePath(decodedurl=@a1)/ListItemAllFields?$select=Id"
+            f"&@a1={rest_path_value(page_url)}"
+        ),
+        # What the "save" step sends: the title, and the page's content.
+        "save_body": {
+            "Title": page_entry["title"],
+            "CanvasContent1": build_canvas_content(page_entry["id"], tags_html + body_html + related_pages_html),
+        },
+    }
+
+
+def write_flow_files(flow_dir, site_url, flow_pages):
+    """pages.json (every page) and pages_test.json (just the first), for
+    the flow to read. Written as UTF-8 with no BOM (an invisible marker
+    some programs put at the start), since Power Automate's json() can
+    trip over one."""
+    parts = urlsplit(site_url)
+    details = {
+        "site_url": f"{parts.scheme}://{parts.netloc}{SITE_PATH}",
+        "template_page": f"{SITE_PATH}/SitePages/{TEMPLATE_PAGE_NAME}",
+    }
+    for file_name, pages in (("pages.json", flow_pages), ("pages_test.json", flow_pages[:1])):
+        with open(os.path.join(flow_dir, file_name), "w", encoding="utf-8", newline="\n") as f:
+            json.dump({**details, "pages": pages}, f, ensure_ascii=False, indent=2)
 
 
 def main():
@@ -363,6 +633,8 @@ def main():
         ],
     ).strip() or suggested_paste_export_dir
 
+    site_url = ask_site_url()
+
     CLASSIFICATION_PATH = os.path.join(EXPORT_DIR, "page_destinations.csv")
 
     manifest, manifest_path = load_export_manifest(EXPORT_DIR)
@@ -393,6 +665,26 @@ def main():
 
     total_pages = len(sharepoint_pages)
     warnings = []
+
+    # Only if a site address was given: work out up front where every page
+    # will live in SharePoint, so pages can link to each other properly,
+    # and start a fresh upload folder (an old run's leftovers would get
+    # uploaded too otherwise).
+    global SITE_PATH, PAGE_URL_BY_TITLE, PAGE_BY_TITLE
+    flow_dir = None
+    flow_pages = []
+    if site_url:
+        SITE_PATH = site_path_from_url(site_url)
+        flow_dir = os.path.join(PASTE_EXPORT_DIR, "power_automate", IMPORT_FOLDER)
+        if os.path.isdir(flow_dir):
+            shutil.rmtree(flow_dir)
+        os.makedirs(flow_dir)
+        PAGE_BY_TITLE = {p["title"]: p for p in manifest}
+        used_names = set()
+        for page_entry in sharepoint_pages:
+            file_name = page_file_name(page_entry["title"], page_entry["id"], used_names)
+            page_entry["sharepoint_url"] = f"{SITE_PATH}/SitePages/{IMPORT_FOLDER}/{file_name}"
+            PAGE_URL_BY_TITLE[page_entry["title"]] = encode_url_path(page_entry["sharepoint_url"])
 
     for page_index, page_entry in enumerate(sharepoint_pages, start=1):
         relative_folder = normalise_relative_path(page_entry["folder"])
@@ -442,6 +734,9 @@ def main():
                 destination_images_folder = os.path.join(destination_folder, "images")
                 shutil.copytree(source_images_folder, destination_images_folder, dirs_exist_ok=True)
 
+            if flow_dir:
+                flow_pages.append(build_flow_page(page_entry, root_element, children_by_parent_id, tags_html, flow_dir))
+
         except Exception as e:
             print(f"    Failed to convert '{page_entry['title']}': {e}")
             warnings.append(f"{page_entry['title']}: {e}")
@@ -450,6 +745,17 @@ def main():
     print(f"\nDone. Converted {converted_count} of {total_pages} pages.")
     print(f"Output saved to: {PASTE_EXPORT_DIR}/")
     print()
+
+    if flow_dir:
+        write_flow_files(flow_dir, site_url, flow_pages)
+        print(f"Power Automate upload folder: {flow_dir}/ ({len(flow_pages)} pages)")
+        print("Drag that whole ConfluenceImport folder into your site's Site Assets")
+        print("library in your browser, then follow docs/power-automate.md - try")
+        print("pages_test.json (one page) before pages.json (all of them).")
+        print("Not yet tried against a real SharePoint site, so check that first")
+        print("test page properly before running the rest.")
+        print()
+        print("Or, to do it by hand instead:")
     print("For each page: open its content.html in a browser, Ctrl+A, Ctrl+C.")
     print("In SharePoint, + New Page > Blank, paste into the text web part.")
     print("Use the first line to set the page's real title, then delete it.")
